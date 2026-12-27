@@ -1,34 +1,42 @@
 ---
-- hosts: www
-  gather_facts: False
-
-  vars:
-    - root_dir: ..
+- name: Provision box with openvpn server
+  hosts: vpn
+  gather_facts: false
 
   pre_tasks:
-    - debug: msg="Pre tasks section"
+    - name: Pre tasks section
+      ansible.builtin.debug:
+        msg: "Pre tasks section"
 
-    - name: ANSIBLE PYTHON | install python 2
-      raw: test -e /usr/bin/python || (apt -qqy update && apt install -qy python-minimal)
-      become: yes
+    - name: ANSIBLE PYTHON | install python 3 fallback if needed
+      ansible.builtin.raw: test -e /usr/bin/python3 || (apt-get -qqy update && apt-get install -qy python3-minimal)
+      become: true
+      changed_when: false
 
-    - name:  UNPRIVILEGED USERS | Get acl dependency (ansible unprivileged user operations magic)
-      apt: pkg="acl"
-      become: yes
+    - name: UNPRIVILEGED USERS | Get acl dependency (ansible unprivileged user operations magic)
+      ansible.builtin.apt:
+        name: acl
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
 
-    - name: gather facts
-      setup:
-
+    - name: Gather facts
+      ansible.builtin.setup:
+      tags: always
 
   roles:
-     - {
-        role: "sa-vpn-openvpn"
-
-       }
+    - role: sa_vpn_openvpn
+      openvpn_users:
+        - {
+            name: "my_user"
+          }
 
   tasks:
+    - name: Tasks section
+      ansible.builtin.debug:
+        msg: "Tasks section"
 
-    - debug: msg="Tasks section"
-
-
-
+    - name: Show generated client profiles
+      ansible.builtin.command: ls -la /root/openvpn-ca/client-configs/files/
+      changed_when: false
+      become: true

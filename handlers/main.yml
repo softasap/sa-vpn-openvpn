@@ -1,2 +1,11 @@
 ---
 # handlers file for sa-vpn-openvpn
+
+- name: OpenVPN | Restart openvpn
+  # handlers inherit the play's become context — explicit escalation needed
+  # (the converge play carries no play-level become by convention)
+  ansible.builtin.service:
+    name: "{{ openvpn_service_name }}"
+    state: restarted
+  when: docker_test is not defined
+  become: true

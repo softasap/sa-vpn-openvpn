@@ -1,5 +1,7 @@
 ---
 # tasks file for sa-vpn-openvpn
 
-  - include_tasks: tasks_openvpn.yml
-
+  - name: OpenVPN | Load platform tasks
+    ansible.builtin.include_tasks: tasks_openvpn.yml
+    tags:
+      - openvpn

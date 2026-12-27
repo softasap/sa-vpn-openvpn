@@ -73,16 +73,17 @@ dev tun
 # and each of the client certificates.
 #
 # Any X509 key management system can be used.
-# OpenVPN can also use a PKCS #12 formatted key file
-# (see "pkcs12" directive in man page).
-ca ca.crt
-cert server.crt
-key server.key  # This file should be kept secret
+# NOTE: key material paths are absolute (role var openvpn_key_dir) — the
+# alpine openrc service does not cd, and EL's openvpn-server@ unit runs
+# with WorkingDirectory=/etc/openvpn/server.
+ca {{ openvpn_key_dir }}/ca.crt
+cert {{ openvpn_key_dir }}/{{ openvpn_ca_key_name }}.crt
+key {{ openvpn_key_dir }}/{{ openvpn_ca_key_name }}.key  # This file should be kept secret
 
 # Diffie hellman parameters.
 # Generate your own with:
 #   openssl dhparam -out dh2048.pem 2048
-dh dh2048.pem
+dh {{ openvpn_key_dir }}/dh2048.pem
 
 # Network topology
 # Should be subnet (addressing via IP)
@@ -241,7 +242,7 @@ keepalive 10 120
 # a copy of this key.
 # The second parameter should be '0'
 # on the server and '1' on the clients.
-tls-auth ta.key 0 # This file is secret
+tls-auth {{ openvpn_key_dir }}/ta.key 0 # This file is secret
 
 # Select a cryptographic cipher.
 # This config item must be copied to

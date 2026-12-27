@@ -1,0 +1,260 @@
+---
+# Verify playbook for the default (libvirt) scenario.
+# openvpn SERVER acceptance:
+#   - config deployed + key material present with sane permissions (0600)
+#   - service active/enabled (systemd hosts; openrc status on alpine)
+#   - LISTENER: the VPN port (role default 1194/udp) is bound
+#   - client .ovpn bundle generated (inline ca/cert/key/tls-auth blocks)
+#   - REAL tunnel test on Debian-family hosts: an openvpn client connects to
+#     the local server and brings up tun0 (bounded wait, then teardown)
+# A running daemon is itself the config-parse proof: the openvpn@ unit runs
+# `openvpn --config <conf>` and exits non-zero on any parse/startup error.
+- name: Verify openvpn installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    # mirrors defaults/main.yml facts — verify plays do not see role facts
+    openvpn_config_path: "{{ '/etc/openvpn/openvpn.conf' if ansible_os_family == 'Alpine' else '/etc/openvpn/server.conf' if ansible_os_family == 'Debian' else '/etc/openvpn/server/server.conf' }}"
+    openvpn_key_dir: "{{ '/etc/openvpn/server' if ansible_os_family == 'RedHat' else '/etc/openvpn' }}"
+    openvpn_service_name: "{{ 'openvpn' if ansible_os_family == 'Alpine' else 'openvpn@server' if ansible_os_family == 'Debian' else 'openvpn-server@server' }}"
+    openvpn_ca_dir: /root/openvpn-ca
+    openvpn_test_user: my_user
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert openvpn package present
+      ansible.builtin.assert:
+        that:
+          - "'openvpn' in ansible_facts.packages"
+          - "'easy-rsa' in ansible_facts.packages"
+        fail_msg: "openvpn/easy-rsa package is not installed"
+        success_msg: "openvpn and easy-rsa packages are installed"
+
+    - name: Verify | Stat openvpn layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: openvpn_layout
+      loop:
+        - /usr/sbin/openvpn
+        - "{{ openvpn_config_path }}"
+        - "{{ openvpn_key_dir }}/ca.crt"
+        - "{{ openvpn_key_dir }}/server.crt"
+        - "{{ openvpn_key_dir }}/server.key"
+        - "{{ openvpn_key_dir }}/ta.key"
+        - "{{ openvpn_key_dir }}/dh2048.pem"
+        - "{{ openvpn_ca_dir }}/client-configs/files/{{ openvpn_test_user }}.ovpn"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify | Assert openvpn layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ openvpn_layout.results }}"
+
+    - name: Verify | Assert secret key material is 0600
+      ansible.builtin.assert:
+        that:
+          - item.stat.mode == '0600'
+        fail_msg: "{{ item.item }} has mode {{ item.stat.mode }} (expected 0600)"
+        success_msg: "{{ item.item }} has sane 0600 permissions"
+      loop: "{{ openvpn_layout.results }}"
+      when:
+        - item.item is match('.*\\.(key)$') or item.item is search('ta.key')
+
+    - name: Verify | Parse CA certificate subject
+      ansible.builtin.command: "openssl x509 -in {{ openvpn_key_dir }}/ca.crt -noout -subject"
+      changed_when: false
+      register: openvpn_ca_subject
+
+    - name: Verify | Show CA subject
+      ansible.builtin.debug:
+        msg: "CA subject: {{ openvpn_ca_subject.stdout | trim }}"
+
+    - name: Verify | Assert service is active (systemd)
+      # systemctl queries instead of service_facts (inconsistent unit mapping)
+      ansible.builtin.command: "systemctl is-active {{ openvpn_service_name }}"
+      changed_when: false
+      register: openvpn_service_active
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: "systemctl is-enabled {{ openvpn_service_name }}"
+      changed_when: false
+      register: openvpn_service_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert openvpn service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - openvpn_service_active.stdout | trim == 'active'
+          - openvpn_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "openvpn service is not running/enabled"
+        success_msg: "openvpn service ({{ openvpn_service_name }}) is running and enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert openvpn service status (openrc/alpine)
+      # service_facts crashes on openrc — plain rc-service query instead
+      ansible.builtin.command: rc-service openvpn status
+      changed_when: false
+      register: openvpn_openrc_status
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert openvpn service started (openrc/alpine)
+      ansible.builtin.assert:
+        that:
+          - openvpn_openrc_status.rc == 0
+        fail_msg: "openvpn openrc service is not started"
+        success_msg: "openvpn openrc service is started"
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Collect UDP listeners (ss)
+      ansible.builtin.command: ss -uln
+      changed_when: false
+      register: openvpn_listeners_ss
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Collect UDP listeners (netstat, alpine busybox)
+      ansible.builtin.command: netstat -uln
+      changed_when: false
+      register: openvpn_listeners_netstat
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Assert VPN port 1194/udp is bound
+      vars:
+        openvpn_listener_dump: "{{ openvpn_listeners_ss.stdout if ansible_os_family != 'Alpine' else openvpn_listeners_netstat.stdout }}"
+      ansible.builtin.assert:
+        that:
+          - "':1194' in openvpn_listener_dump"
+        fail_msg: "no listener bound on VPN port 1194/udp"
+        success_msg: "openvpn listener bound on 1194/udp"
+
+    - name: Verify | Assert client .ovpn carries inline cert blocks
+      # make_config.sh bundles ca/cert/key/tls-auth inline into the profile
+      ansible.builtin.command: "grep -c '<ca>' {{ openvpn_ca_dir }}/client-configs/files/{{ openvpn_test_user }}.ovpn"
+      changed_when: false
+      register: openvpn_ovpn_ca_block
+      # noqa: command-instead-of-module
+
+    - name: Verify | Assert inline ca block present in client profile
+      ansible.builtin.assert:
+        that:
+          - openvpn_ovpn_ca_block.stdout | int >= 1
+        fail_msg: "client .ovpn bundle misses the inline <ca> block"
+        success_msg: "client .ovpn bundle carries inline cert material"
+
+    # ---- REAL tunnel test (Debian family: ubuntu2404, debian13) ----
+    # An openvpn client connects to the local server and gets a VPN address
+    # from the server pool. Round-trip proof: the server pushes
+    # `ping 10 / ping-restart 120` — if the encrypted data channel did NOT
+    # round-trip, the client logs a ping-restart and re-handshakes within
+    # 120s. Soaking 130s and asserting ONE handshake + no restart lines is
+    # a kernel-free bidirectional proof (ping -I tunX is unusable here:
+    # client and server tun devices live in the same kernel, so the echo
+    # reply takes the LOCAL shortcut and never arrives on tun1).
+    # Teardown by PID file (never pkill -x openvpn — that would kill the
+    # SERVER daemon too).
+    - name: Verify | Acceptance | Clean up any stale test client
+      ansible.builtin.shell: |
+        if [ -f /tmp/sa-vpn-client-test.pid ]; then
+          kill "$(cat /tmp/sa-vpn-client-test.pid)" 2>/dev/null || true
+          rm -f /tmp/sa-vpn-client-test.pid /tmp/sa-vpn-client-test.log
+        fi
+      changed_when: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Start openvpn client against local server
+      ansible.builtin.command: >-
+        openvpn --config {{ openvpn_ca_dir }}/client-configs/files/{{ openvpn_test_user }}.ovpn
+        --daemon --writepid /tmp/sa-vpn-client-test.pid
+        --log-append /tmp/sa-vpn-client-test.log
+      changed_when: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Wait for the client tunnel handshake (bounded)
+      ansible.builtin.shell: grep -q "Initialization Sequence Completed" /tmp/sa-vpn-client-test.log
+      changed_when: false
+      register: openvpn_client_ready
+      until: openvpn_client_ready.rc == 0
+      retries: 12
+      delay: 5
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Read client tunnel log
+      ansible.builtin.slurp:
+        src: /tmp/sa-vpn-client-test.log
+      register: openvpn_client_log_raw
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Show client VPN address
+      ansible.builtin.debug:
+        msg: "client tunnel: {{ (openvpn_client_log_raw.content | b64decode | regex_findall('net_addr_ptp_v4_add: ([0-9.]+) peer') | first) | default('NO-IP', true) }}"
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Assert client handshake and VPN address
+      ansible.builtin.assert:
+        that:
+          - openvpn_client_ready.rc == 0
+          - openvpn_client_log_raw.content | b64decode is search('net_addr_ptp_v4_add: 10\\.8\\.0\\.[0-9]+ peer')
+          - openvpn_client_log_raw.content | b64decode is not search('10\\.8\\.0\\.1 peer')
+        fail_msg: "openvpn client did not complete the tunnel handshake with a pool address"
+        success_msg: "openvpn client handshake completed with VPN address {{ (openvpn_client_log_raw.content | b64decode | regex_findall('net_addr_ptp_v4_add: ([0-9.]+) peer') | first) }}"
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Soak the data channel (keepalive round-trip window)
+      # client ping-restart fires at 120s of one-way data channel — 130s
+      # quiet survival proves bidirectional encrypted round-trip
+      ansible.builtin.command: sleep 130
+      changed_when: false
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Re-read client tunnel log after soak
+      ansible.builtin.slurp:
+        src: /tmp/sa-vpn-client-test.log
+      register: openvpn_client_log_soak
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Assert tunnel round-trip survived the soak
+      ansible.builtin.assert:
+        that:
+          - openvpn_client_log_soak.content | b64decode | regex_findall('Initialization Sequence Completed') | length == 1
+          - openvpn_client_log_soak.content | b64decode is not search('Inactivity timeout')
+          - openvpn_client_log_soak.content | b64decode is not search('Connection reset')
+          - openvpn_client_log_soak.content | b64decode is not search('SIGTERM')
+        fail_msg: "VPN data channel did not round-trip (client restarted or dropped within the keepalive window)"
+        success_msg: "REAL tunnel established: single handshake survived the 130s keepalive window (bidirectional data channel round-trip)"
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Tear down test client
+      ansible.builtin.shell: |
+        if [ -f /tmp/sa-vpn-client-test.pid ]; then
+          kill "$(cat /tmp/sa-vpn-client-test.pid)" || true
+          rm -f /tmp/sa-vpn-client-test.pid
+        fi
+        rm -f /tmp/sa-vpn-client-test.log
+      changed_when: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Report openvpn version
+      ansible.builtin.command: /usr/sbin/openvpn --version
+      changed_when: false
+      register: openvpn_version_out
+
+    - name: Verify | Show openvpn version
+      ansible.builtin.debug:
+        msg: "openvpn reports {{ openvpn_version_out.stdout_lines | first | trim }}"
+
+    # NOTE: privileged checks run with become (set on this play) and use
+    # absolute binary paths — the vagrant user's PATH may not include sbin.

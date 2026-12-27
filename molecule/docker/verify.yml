@@ -1,0 +1,74 @@
+---
+# Verify playbook for the docker scenario (what CI runs).
+# docker_test skips kernel-touching and service tasks in the role, so the
+# acceptance here is: package + config/key layout + permissions +
+# `openvpn --version` report. NO tun device creation, NO firewall/sysctl,
+# NO systemd asserts (containers may lack systemd as PID 1) —
+# host-isolation rule: no kernel interaction in containers.
+- name: Verify openvpn installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    openvpn_config_path: /etc/openvpn/server.conf
+    openvpn_ca_dir: /root/openvpn-ca
+    openvpn_test_user: my_user
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert openvpn package present
+      ansible.builtin.assert:
+        that:
+          - "'openvpn' in ansible_facts.packages"
+          - "'easy-rsa' in ansible_facts.packages"
+        fail_msg: "openvpn/easy-rsa package is not installed"
+        success_msg: "openvpn and easy-rsa packages are installed"
+
+    - name: Verify | Stat openvpn layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: openvpn_layout
+      loop:
+        - /usr/sbin/openvpn
+        - "{{ openvpn_config_path }}"
+        - /etc/openvpn/ca.crt
+        - /etc/openvpn/server.crt
+        - /etc/openvpn/server.key
+        - /etc/openvpn/ta.key
+        - /etc/openvpn/dh2048.pem
+        - "{{ openvpn_ca_dir }}/client-configs/files/{{ openvpn_test_user }}.ovpn"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify | Assert openvpn layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ openvpn_layout.results }}"
+
+    - name: Verify | Assert secret key material is 0600
+      ansible.builtin.assert:
+        that:
+          - item.stat.mode == '0600'
+        fail_msg: "{{ item.item }} has mode {{ item.stat.mode }} (expected 0600)"
+        success_msg: "{{ item.item }} has sane 0600 permissions"
+      loop: "{{ openvpn_layout.results }}"
+      when:
+        - item.item is match('.*\\.(key)$') or item.item is search('ta.key')
+
+    - name: Verify | Report openvpn version
+      ansible.builtin.command: /usr/sbin/openvpn --version
+      changed_when: false
+      register: openvpn_version_out
+
+    - name: Verify | Show openvpn version
+      ansible.builtin.debug:
+        msg: "openvpn reports {{ openvpn_version_out.stdout_lines | first | trim }}"

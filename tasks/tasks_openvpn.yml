@@ -1,233 +1,339 @@
 ---
-  - name: OpenVPN | Install packages
-    apt: pkg="{{ item }}"
-    with_items:
-      -  "openvpn"
-      -  "easy-rsa"
-      -  "unzip"
-    become: yes
+# openvpn role tasks. easy-rsa 3 based (the distro-shipped easy-rsa is 3.x
+# on every supported family; the legacy easy-rsa 2 pkitool/build-ca flow
+# is gone — see README "Migration from easy-rsa 2" notes).
+
+# ---------- install ----------
+
+  - name: OpenVPN | Install packages (Debian/Ubuntu)
+    ansible.builtin.apt:
+      name: "{{ openvpn_packages }}"
+      state: present
+    become: true
+    when: ansible_os_family == 'Debian'
     tags:
       - openvpn
+
+  - name: OpenVPN | Install EPEL repository (EL9)
+    ansible.builtin.dnf:
+      name: epel-release
+      state: present
+    become: true
+    when: ansible_os_family == 'RedHat'
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Install packages (EL9, openvpn from EPEL)
+    ansible.builtin.dnf:
+      name: "{{ openvpn_packages }}"
+      state: present
+    become: true
+    when: ansible_os_family == 'RedHat'
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Install packages (Alpine)
+    community.general.apk:
+      name: "{{ openvpn_packages }}"
+      state: present
+    become: true
+    when: ansible_os_family == 'Alpine'
+    tags:
+      - openvpn
+
+# ---------- per-family facts ----------
+
+  - name: OpenVPN | Resolve easy-rsa binary
+    ansible.builtin.stat:
+      path: "{{ item }}"
+    loop: "{{ openvpn_easyrsa_bin_candidates }}"
+    register: easyrsa_bin_stats
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Set easy-rsa binary path
+    ansible.builtin.set_fact:
+      openvpn_easyrsa_bin: "{{ (easyrsa_bin_stats.results | selectattr('stat.exists', 'equalto', true) | map(attribute='item') | first) }}"
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Resolve per-family config path and service name
+    # systemd hosts: openvpn@<name> (debian) / openvpn-server@<name> (EL,
+    # WorkingDirectory=/etc/openvpn/server) / openrc openvpn (alpine,
+    # /etc/openvpn/openvpn.conf). Key material deploys into openvpn_key_dir
+    # and the server template references it by absolute path (openrc does
+    # not cd, so relative paths are unsafe there).
+    ansible.builtin.set_fact:
+      openvpn_config_path: "{{ '/etc/openvpn/openvpn.conf' if ansible_os_family == 'Alpine' else '/etc/openvpn/server.conf' if ansible_os_family == 'Debian' else '/etc/openvpn/server/' ~ openvpn_ca_key_name ~ '.conf' }}"
+      openvpn_key_dir: "{{ '/etc/openvpn/server' if ansible_os_family == 'RedHat' else '/etc/openvpn' }}"
+      openvpn_service_name: "{{ 'openvpn' if ansible_os_family == 'Alpine' else 'openvpn@' ~ openvpn_ca_key_name if ansible_os_family == 'Debian' else 'openvpn-server@' ~ openvpn_ca_key_name }}"
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Make key material directory
+    ansible.builtin.file:
+      path: "{{ openvpn_key_dir }}"
+      state: directory
+      mode: "u=rwx,g=rx,o=rx"
+    become: true
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Detect iptables binary
+    # alpine ships no iptables by default — NAT setup is skipped there
+    # (install iptables + set firewall_used explicitly to arrange NAT)
+    ansible.builtin.command: iptables --version
+    changed_when: false
+    failed_when: false
+    register: openvpn_iptables_binary
+    become: true
+    tags:
+      - openvpn
+
+# ---------- CA (easy-rsa 3) ----------
 
   - name: OpenVPN | Make OpenCA dir
-    file: path="{{ openvpn_ca_dir }}" state="absent"
-    become: yes
+    ansible.builtin.file:
+      path: "{{ openvpn_ca_dir }}"
+      state: directory
+      mode: "u=rwx,g=,o="
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | Initialize OpenCA dir
-    shell: "make-cadir {{ openvpn_ca_dir }}"
-    become: yes
-    tags:
-      - openvpn
-      - skip_ansible_lint
-
-  - name: OpenVPN | patch {{ openvpn_ca_dir }}/vars
-    lineinfile:
+  - name: OpenVPN | Patch easy-rsa vars (country, org, key size ...)
+    # vars file may not exist yet — create it; easy-rsa 3 sources ./vars
+    # from the working directory
+    ansible.builtin.lineinfile:
       dest: "{{ openvpn_ca_dir }}/vars"
       regexp: "{{ item.regexp }}"
       line: "{{ item.line }}"
-      insertafter: "{{ item.insertafter | default('EOF') }}"
+      create: true
+      mode: "u=rw,g=,o="
     with_items: "{{ openvpn_ca_vars_properties | default([]) }}"
-    become: yes
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | patch extra {{ openvpn_ca_dir }}/vars
-    lineinfile:
+  - name: OpenVPN | Patch extra easy-rsa vars
+    ansible.builtin.lineinfile:
       dest: "{{ openvpn_ca_dir }}/vars"
       regexp: "{{ item.regexp }}"
       line: "{{ item.line }}"
-      insertafter: "{{ item.insertafter | default('EOF') }}"
+      create: true
+      mode: "u=rw,g=,o="
     with_items: "{{ openvpn_ca_vars_properties_extra | default([]) }}"
-    become: yes
+    become: true
     tags:
       - openvpn
 
-
-  - name: OpenVPN | Build Certificate Authority
-    shell: ". {{ openvpn_ca_dir }}/vars &&  ./clean-all"
+  - name: OpenVPN | Initialize PKI (easy-rsa 3)
+    ansible.builtin.command: "{{ openvpn_easyrsa_bin }} --batch init-pki"
     args:
       chdir: "{{ openvpn_ca_dir }}"
-    become: yes
+      creates: "{{ openvpn_ca_dir }}/pki"
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
 
   - name: OpenVPN | Build Root CA
-    shell: ". {{ openvpn_ca_dir }}/vars &&  echo -en \"\n\n\n\n\n\n\n\ny\ny\n\" | ./build-ca"
+    ansible.builtin.command: "{{ openvpn_easyrsa_bin }} --batch build-ca nopass"
     args:
       chdir: "{{ openvpn_ca_dir }}"
-    become: yes
+      creates: "{{ openvpn_ca_dir }}/pki/ca.crt"
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
-
-  - name: OpenVPN | Build Certificate Authority
-    shell: ". {{ openvpn_ca_dir }}/vars &&  ./clean-all"
-    args:
-      chdir: "{{ openvpn_ca_dir }}"
-    become: yes
-    tags:
-      - openvpn
-      - skip_ansible_lint
-
-  - name: OpenVPN | Init ca.* certs
-    shell: ". {{ openvpn_ca_dir }}/vars &&  ./pkitool --initca"
-    args:
-      chdir: "{{ openvpn_ca_dir }}"
-    become: yes
-    tags:
-      - openvpn
-      - skip_ansible_lint
 
   - name: OpenVPN | Create the Server Certificate
-#    shell: ". {{ openvpn_ca_dir }}/vars &&  echo -en \"\n\n\n\n\n\n\n\n\n\ny\ny\ny\ny\n\" | ./build-key-server {{ openvpn_ca_key_name }}"
-    shell: ". {{ openvpn_ca_dir }}/vars && EASY_RSA=${EASY_RSA:-.} ./pkitool --server {{ openvpn_ca_key_name }}"
+    ansible.builtin.command: "{{ openvpn_easyrsa_bin }} --batch build-server-full {{ openvpn_ca_key_name }} nopass"
     args:
       chdir: "{{ openvpn_ca_dir }}"
-    become: yes
-    register: create_cert_results
-    changed_when: "'error' not in create_cert_results.stderr"
-    failed_when: "'Data Base Updated' not in create_cert_results.stderr"
+      creates: "{{ openvpn_ca_dir }}/pki/issued/{{ openvpn_ca_key_name }}.crt"
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
 
-  - name: OpenVPN | generate a strong Diffie-Hellman keys
-    shell: ". {{ openvpn_ca_dir }}/vars &&  ./build-dh"
+  - name: OpenVPN | Generate a strong Diffie-Hellman keys
+    ansible.builtin.command: "{{ openvpn_easyrsa_bin }} --batch gen-dh"
     args:
       chdir: "{{ openvpn_ca_dir }}"
-    become: yes
+      creates: "{{ openvpn_ca_dir }}/pki/dh.pem"
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
 
-  - name: OpenVPN | generate an HMAC signature to strengthen the server's TLS integrity verification
-    shell: "openvpn --genkey --secret keys/ta.key"
+  - name: OpenVPN | Generate an HMAC signature to strengthen the server's TLS integrity verification
+    # openvpn 2.6 `--genkey secret <file>` syntax (the legacy
+    # `--genkey --secret` form is deprecated)
+    ansible.builtin.command: "openvpn --genkey secret {{ openvpn_ca_dir }}/pki/ta.key"
+    args:
+      creates: "{{ openvpn_ca_dir }}/pki/ta.key"
+    become: true
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Generate a Client Certificate and Key Pair (no password)
+    ansible.builtin.command: "{{ openvpn_easyrsa_bin }} --batch build-client-full {{ item.name }} nopass"
     args:
       chdir: "{{ openvpn_ca_dir }}"
-    become: yes
-    tags:
-      - openvpn
-      - skip_ansible_lint
-
-  - name: OpenVPN | Generate a Client Certificate and Key Pair
-#    shell: ". {{ openvpn_ca_dir }}/vars && echo -en \"\n\n\n\n\n\n\n\n\n\ny\ny\n\" | ./build-key {{ item.name }}"
-    shell: ". {{ openvpn_ca_dir }}/vars && ./build-key --batch {{ item.name }}"
+      creates: "{{ openvpn_ca_dir }}/pki/issued/{{ item.name }}.crt"
     with_items: "{{ openvpn_users | default([]) }}"
     when: item.password is not defined
-    args:
-      chdir: "{{ openvpn_ca_dir }}"
-    become: yes
-    register: create_client_nopass_results
-    changed_when: "'error' not in create_client_nopass_results.stderr"
-    failed_when: "'Data Base Updated' not in create_client_nopass_results.stderr"
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
 
-  - name: OpenVPN | Generate a Client Certificate and Key Pair
-    shell: ". {{ openvpn_ca_dir }}/vars &&  echo -en \"{{ item.password }}\n{{ item.password }}\n\" | ./build-key-pass --batch  {{ item.name }}"
+  - name: OpenVPN | Generate a Client Certificate and Key Pair (password protected)
+    # non-interactive passphrase via openssl pass phrases env vars
+    ansible.builtin.command:
+      argv:
+        - env
+        - "EASYRSA_PASSIN=pass:{{ item.password }}"
+        - "EASYRSA_PASSOUT=pass:{{ item.password }}"
+        - "{{ openvpn_easyrsa_bin }}"
+        - --batch
+        - build-client-full
+        - "{{ item.name }}"
     args:
       chdir: "{{ openvpn_ca_dir }}"
+      creates: "{{ openvpn_ca_dir }}/pki/issued/{{ item.name }}.crt"
     with_items: "{{ openvpn_users | default([]) }}"
     when: item.password is defined
-    become: yes
-    register: create_client_results
-    changed_when: "'error' not in create_client_results.stderr"
-    failed_when: "'Data Base Updated' not in create_client_results.stderr"
-    tags:
-      - openvpn
-      - skip_ansible_lint
-
-  - name: OpenVPN | Copy files to /etc/openvpn
-    copy: remote_src=True src="{{ openvpn_ca_dir }}/keys/{{ item }}" dest="/etc/openvpn/{{ item }}"
-    with_items:
-      - "ca.crt"
-      - "ca.key"
-      - "{{ openvpn_ca_key_name }}.crt"
-      - "{{ openvpn_ca_key_name }}.key"
-      - "ta.key"
-      - "dh2048.pem"
-    become: yes
+    become: true
+    no_log: true
     tags:
       - openvpn
 
-  - name: OpenVPN | Unpack server.conf from samples if missed
-    shell: "gunzip -c /usr/share/doc/openvpn/examples/sample-config-files/server.conf.gz > /etc/openvpn/server.conf"
-    ignore_errors: true
-    register: config_sample_used
-    become: yes
+# ---------- deploy key material ----------
+
+  - name: OpenVPN | Deploy key material to {{ openvpn_key_dir }}
+    ansible.builtin.copy:
+      remote_src: true
+      src: "{{ openvpn_ca_dir }}/pki/{{ item.src }}"
+      dest: "{{ openvpn_key_dir }}/{{ item.dest }}"
+      mode: "{{ item.mode }}"
+    loop:
+      - {src: ca.crt, dest: ca.crt, mode: "u=rw,g=r,o=r"}
+      - {src: private/ca.key, dest: ca.key, mode: "u=rw,g=,o="}
+      - {src: "issued/{{ openvpn_ca_key_name }}.crt", dest: "{{ openvpn_ca_key_name }}.crt", mode: "u=rw,g=r,o=r"}
+      - {src: "private/{{ openvpn_ca_key_name }}.key", dest: "{{ openvpn_ca_key_name }}.key", mode: "u=rw,g=,o="}
+      - {src: ta.key, dest: ta.key, mode: "u=rw,g=,o="}
+      - {src: dh.pem, dest: dh2048.pem, mode: "u=rw,g=r,o=r"}
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
 
-  - name: OpenVPN | template server.conf from local state
-    template: src="{{ role_dir }}/templates/server.conf.j2" dest="/etc/openvpn/server.conf"
-    when: config_sample_used is failed
-    become: yes
+# ---------- server config ----------
+
+  - name: OpenVPN | Stat server config
+    # template runs ONCE (on fresh install); the openvpn_*_conf_properties
+    # lineinfile patches own the file afterwards — re-templating every run
+    # would reset patched lines and oscillate with the patches forever
+    ansible.builtin.stat:
+      path: "{{ openvpn_config_path }}"
+      get_checksum: false
+    register: openvpn_conf_stat
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | patch /etc/openvpn/server.conf
-    lineinfile:
-      dest: "/etc/openvpn/server.conf"
+  - name: OpenVPN | Template server.conf
+    ansible.builtin.template:
+      src: server.conf.j2
+      dest: "{{ openvpn_config_path }}"
+      mode: "u=rw,g=r,o=r"
+    when: not openvpn_conf_stat.stat.exists
+    notify: OpenVPN | Restart openvpn
+    become: true
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Patch {{ openvpn_config_path }}
+    ansible.builtin.lineinfile:
+      dest: "{{ openvpn_config_path }}"
       regexp: "{{ item.regexp }}"
       line: "{{ item.line }}"
-      insertafter: "{{ item.insertafter | default('EOF') }}"
     with_items: "{{ openvpn_server_conf_properties | default([]) }}"
-    become: yes
+    notify: OpenVPN | Restart openvpn
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | patch extra /etc/openvpn/server.conf
-    lineinfile:
-      dest: "/etc/openvpn/server.conf"
+  - name: OpenVPN | Patch extra {{ openvpn_config_path }}
+    ansible.builtin.lineinfile:
+      dest: "{{ openvpn_config_path }}"
       regexp: "{{ item.regexp }}"
       line: "{{ item.line }}"
-      insertafter: "{{ item.insertafter | default('EOF') }}"
     with_items: "{{ openvpn_server_conf_properties_extra | default([]) }}"
-    become: yes
+    notify: OpenVPN | Restart openvpn
+    become: true
     tags:
       - openvpn
+
+# ---------- kernel settings + firewall (skipped in docker test scenario) ----------
 
   - name: OpenVPN | Keys in sysctl.conf
-    sysctl: name={{ item.name }} value={{ item.value }} ignoreerrors=yes state={{ item.state | default('present') }}
+    ansible.posix.sysctl:
+      name: "{{ item.name }}"
+      value: "{{ item.value }}"
+      ignoreerrors: true
+      state: "{{ item.state | default('present') }}"
     with_items: "{{ openvpn_sysctl_conf_lines | default([]) }}"
     when: docker_test is not defined
-    become: yes
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | Keys in sysctl.conf (apply)
-    shell: sysctl --system
-    become: yes
+  - name: OpenVPN | Apply sysctl (systemd families)
+    # busybox sysctl on alpine has no --system mode
+    ansible.builtin.command: sysctl --system
+    when:
+      - docker_test is not defined
+      - ansible_os_family != 'Alpine'
+    changed_when: false
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
 
-# https://lists.debian.org/debian-kernel/2016/09/msg00150.html
-# Who uses old kernels now ? We are targeting new one
-
-  - name: OpenVPN | iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
-    shell: iptables -t nat -A POSTROUTING -o {{ openvpn_interface }} -j MASQUERADE
-    when: (firewall_used is not defined) or firewall_used == 'iptables'
-    become: yes
+  - name: OpenVPN | Apply sysctl (alpine)
+    ansible.builtin.command: sysctl -p /etc/sysctl.conf
+    when:
+      - docker_test is not defined
+      - ansible_os_family == 'Alpine'
+    changed_when: false
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
 
-  - name: OpenVPN | iptables-save
-    shell: iptables-save
-    when: (firewall_used is not defined) or firewall_used == 'iptables'
-    become: yes
+  - name: OpenVPN | Detect iptables MASQUERADE rule
+    # legacy appended the rule on every run (not idempotent); -C check first
+    ansible.builtin.command: "iptables -t nat -C POSTROUTING -o {{ openvpn_interface }} -j MASQUERADE"
+    register: openvpn_masq_present
+    failed_when: false
+    changed_when: false
+    when:
+      - docker_test is not defined
+      - (firewall_used is not defined) or firewall_used == 'iptables'
+      - openvpn_iptables_binary.rc == 0
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
+
+  - name: OpenVPN | iptables POSTROUTING MASQUERADE via {{ openvpn_interface }}
+    ansible.builtin.command: "iptables -t nat -A POSTROUTING -o {{ openvpn_interface }} -j MASQUERADE"
+    changed_when: true
+    when:
+      - docker_test is not defined
+      - (firewall_used is not defined) or firewall_used == 'iptables'
+      - openvpn_iptables_binary.rc == 0
+      - openvpn_masq_present.rc is defined and openvpn_masq_present.rc != 0
+    become: true
+    tags:
+      - openvpn
 
   - name: OpenVPN | /etc/ufw/before.rules
-    blockinfile:
+    ansible.builtin.blockinfile:
       dest: /etc/ufw/before.rules
       insertbefore: "^# Don't delete these required lines, otherwise there will be errors$"
       block: |
@@ -235,111 +341,114 @@
        *nat
        :POSTROUTING ACCEPT [0:0]
 
-       # Forward traffic through eth0 - Change to match you out-interface
+       # Forward traffic through the vpn outbound interface
        -A POSTROUTING -s {{ openvpn_remote_network }}.0/24 -o {{ openvpn_interface }} -j MASQUERADE
 
        # don't delete the 'COMMIT' line or these nat table rules won't
        # be processed
        COMMIT
-    when: "firewall_used|default('iptables') == 'ufw'"
-    become: yes
+    when:
+      - docker_test is not defined
+      - firewall_used | default('iptables') == 'ufw'
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | Detect openvpn upstart name format
-    shell: test -x /etc/init.d/openvpn
-    ignore_errors: true
-    register: openvpn_oldstyle_name
-    tags:
-      - skip_ansible_lint
+# ---------- service ----------
 
-  - name: OpenVPN | Enable and start service (openvpn@ca_key_name format)
-    service: name="openvpn@{{ openvpn_ca_key_name }}" state="restarted" enabled="yes"
-    when: docker_test is not defined and openvpn_oldstyle_name is failed
-    become: yes
-    tags:
-      - openvpn
-
-  - name: OpenVPN | Enable and start service (openvpn format)
-    service: name="openvpn" state="restarted" enabled="yes"
-    when: docker_test is not defined and not openvpn_oldstyle_name is failed
-    become: yes
+  - name: OpenVPN | Enable and start service
+    # started (not restarted) keeps the idempotence step green; config
+    # changes flow through the Restart handler
+    ansible.builtin.service:
+      name: "{{ openvpn_service_name }}"
+      state: started
+      enabled: true
+    when: docker_test is not defined
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | Make client-configs dir
-    file: path="{{ openvpn_ca_dir }}/client-configs/files" state="directory"
-    become: yes
+# ---------- client configs ----------
+
+  - name: OpenVPN | Make client-configs dirs
+    ansible.builtin.file:
+      path: "{{ openvpn_ca_dir }}/client-configs/{{ item }}"
+      state: directory
+      mode: "u=rwx,g=rx,o="
+    loop:
+      - files
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | Copy boilerplate for client config
-    copy:
-      remote_src: True
-      src: "/usr/share/doc/openvpn/examples/sample-config-files/client.conf"
+  - name: OpenVPN | Stat client base.conf
+    ansible.builtin.stat:
+      path: "{{ openvpn_ca_dir }}/client-configs/base.conf"
+      get_checksum: false
+    register: openvpn_base_conf_stat
+    become: true
+    tags:
+      - openvpn
+
+  - name: OpenVPN | Template client base.conf
+    ansible.builtin.template:
+      src: client.conf.j2
       dest: "{{ openvpn_ca_dir }}/client-configs/base.conf"
-    ignore_errors: true
-    register: client_config_sample_used
-    become: yes
+      mode: "u=rw,g=r,o=r"
+    when: not openvpn_base_conf_stat.stat.exists
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | template base.conf from local state
-    template: src="{{ role_dir }}/templates/server.conf.j2" dest="{{ openvpn_ca_dir }}/client-configs/base.conf"
-    when: client_config_sample_used is failed
-    become: yes
-    tags:
-      - openvpn
-
-
-  - name: OpenVPN | patch {{ openvpn_ca_dir }}/client-configs/base.conf
-    lineinfile:
+  - name: OpenVPN | Patch client base.conf
+    ansible.builtin.lineinfile:
       dest: "{{ openvpn_ca_dir }}/client-configs/base.conf"
       regexp: "{{ item.regexp }}"
       line: "{{ item.line }}"
-      insertafter: "{{ item.insertafter | default('EOF') }}"
     with_items: "{{ openvpn_client_properties | default([]) }}"
-    become: yes
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | patch extra {{ openvpn_ca_dir }}/client-configs/base.conf
-    lineinfile:
+  - name: OpenVPN | Patch extra client base.conf
+    ansible.builtin.lineinfile:
       dest: "{{ openvpn_ca_dir }}/client-configs/base.conf"
       regexp: "{{ item.regexp }}"
       line: "{{ item.line }}"
-      insertafter: "{{ item.insertafter | default('EOF') }}"
     with_items: "{{ openvpn_client_properties_extra | default([]) }}"
-    become: yes
+    become: true
     tags:
       - openvpn
 
   - name: OpenVPN | Template make_config.sh
-    template:
-      src: "{{ role_dir }}/templates/make_config.sh.j2"
+    ansible.builtin.template:
+      src: make_config.sh.j2
       dest: "{{ openvpn_ca_dir }}/client-configs/make_config.sh"
       mode: "u=rwx,g=rx,o="
-    become: yes
+    become: true
     tags:
       - openvpn
 
-  - name: OpenVPN | Generate Generate Client Configurations
-    shell: "./make_config.sh {{ item.name }}"
+  - name: OpenVPN | Generate client configurations (.ovpn bundles)
+    ansible.builtin.command: "./make_config.sh {{ item.name }}"
     args:
       chdir: "{{ openvpn_ca_dir }}/client-configs"
+      creates: "{{ openvpn_ca_dir }}/client-configs/files/{{ item.name }}.ovpn"
     with_items: "{{ openvpn_users | default([]) }}"
-    become: yes
+    become: true
     tags:
       - openvpn
-      - skip_ansible_lint
 
   - name: Download OpenVPN profiles
-    synchronize:
+    ansible.posix.synchronize:
       mode: pull
       src: "{{ openvpn_ca_dir }}/client-configs/files/{{ item.name }}.ovpn"
       dest: "{{ playbook_dir }}/{{ item.name }}.ovpn"
     with_items: "{{ openvpn_users | default([]) }}"
-    ignore_errors: yes
-    become: yes
+    # controller-side pull — skips cleanly when the controller lacks rsync;
+    # synchronize reports changed on every pull — treat as informational
+    failed_when: false
+    changed_when: false
+    become: true
     tags:
       - openvpn

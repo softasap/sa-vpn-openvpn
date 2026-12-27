@@ -33,8 +33,10 @@ dev tun
 # Are we connecting to a TCP or
 # UDP server?  Use the same setting as
 # on the server.
+# NOTE: only ONE proto line is active — the role's openvpn_client_properties
+# patch rewrites the commented tcp line to the active proto udp one.
 ;proto tcp
-proto udp
+;proto udp
 
 # The hostname/IP and port of the server.
 # You can have multiple remote entries
